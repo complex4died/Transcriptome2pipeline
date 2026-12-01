@@ -14,7 +14,8 @@ Rebuild/
 │   ├── functions/
 │   │   ├── gene_find.R           # 基因注释查询（Ensembl ID ↔ Symbol，Human / Mouse / Rat）
 │   │   ├── counts_convert.R      # 表达矩阵标准化转换（CPM / log2CPM / TPM / log2TPM）
-│   │   ├── counts_degs.R         # 差异表达分析（limma-voom / DESeq2 自适应双引擎）
+│   │   ├── counts_degs.R         # 差异表达分析（Raw Counts：limma-voom / DESeq2 自适应双引擎）
+│   │   ├── TPM_degs.R            # 差异表达分析（TPM / 连续表达矩阵：标准 limma）
 │   │   ├── function_plot.R       # 统一主题 my_theme + 火山图
 │   │   ├── function_pca.R        # PCA 主成分分析散点图
 │   │   ├── function_heatmap.R    # 差异基因热图（ComplexHeatmap 封装，支持分组切分）
@@ -118,6 +119,37 @@ deg_out <- run_deg(
 | `pvalue` | 原始 P 值 |
 | `padj` | BH 校正后 P 值（FDR） |
 | `Change` | 分类标注：`Up` / `Down` / `Stable` |
+
+---
+
+### 3b. `TPM_degs.R` — TPM / 连续矩阵差异表达分析（标准 `limma`）
+
+适用于 **TPM / FPKM / 芯片** 等连续型表达矩阵（严禁传入 `DESeq2` / `edgeR` / `limma-voom`）：
+
+- 基于标准 `limma` 流程（`lmFit` → `contrasts.fit` → `eBayes(trend = TRUE)`）
+- `log2_transform = FALSE`（默认关闭）：若输入已是 `log2(TPM + 1)` 保持默认即可；若输入为原始线性 TPM，设 `log2_transform = TRUE` 自动执行 `log2(x + log2_offset)`（默认 `log2_offset = 1`）
+- 自动过滤零方差与全 `NA` 基因，支持协变量校正（`covariates`）、`padj` / `pvalue` 切换与 `robust` 选项
+- 返回结构与 `run_deg()` 完全一致（`list(table, summary, sig_genes)`），可直接无缝衔接 `plot_volcano()`、`plot_heatmap()` 及 `function_enrichment.R`
+
+```r
+source("R/functions/TPM_degs.R")
+
+deg_out <- run_deg_limma(
+  expr_matrix    = exp_tpm_log2,
+  sample_info    = sample_info,
+  group_col      = "Groups",
+  case           = "Tumor",
+  control        = "Normal",
+  covariates     = NULL,
+  log2_transform = FALSE,       # 原始线性 TPM 时改为 TRUE
+  log2_offset    = 1,
+  trend          = TRUE,
+  robust         = FALSE,
+  logfc_cutoff   = 1.5,
+  pval_cutoff    = 0.05,
+  pval_type      = "padj"       # 或 "pvalue"
+)
+```
 
 ---
 
@@ -314,7 +346,8 @@ df %>% dplyr::select(symbol, log2FC)
 ### 5. DESeq2 / edgeR 输入必须是原始整数 Counts
 
 `DESeq2` 和 `edgeR` 底层基于负二项分布回归，  
-严禁将 CPM / TPM / log-transformed 矩阵直接传入，否则结果错误。
+严禁将 CPM / TPM / log-transformed 矩阵直接传入，否则结果错误。  
+若输入为 TPM / FPKM / 芯片等连续表达矩阵，请使用 `TPM_degs.R` 中的 `run_deg_limma()`。
 
 ### 6. `ggplot2` 统一主题（`my_theme`）配色与坐标轴规范
 
