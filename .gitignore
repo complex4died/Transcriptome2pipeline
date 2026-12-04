@@ -67,7 +67,7 @@ dir_temp/*
 R/dir_temp/*
 !R/dir_temp/.gitkeep
 
-
+temp/*
 
 
 /.quarto/
