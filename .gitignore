@@ -69,3 +69,6 @@ R/dir_temp/*
 
 
 
+
+/.quarto/
+**/*.quarto_ipynb

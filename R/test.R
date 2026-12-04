@@ -1,8 +1,9 @@
 rm(list = ls())
 
-path_origin <- "/Users/latterday/Desktop/Project/Rebuild/R/"
-path_origin <- path.expand(path_origin)   # 展开 ~，避免部分文件函数不识别
-
+path_origin <- normalizePath("R", mustWork = FALSE)   # 在项目根目录下运行 Rscript R/test.R
+if (!dir.exists(path_origin)) {
+  stop("未找到 R/ 目录，请在项目根目录（Rebuild/）下运行本脚本")
+}
 setwd(file.path(path_origin, "dir_temp"))
 
 library(data.table)

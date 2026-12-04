@@ -17,21 +17,65 @@ Rebuild/
 │   │   ├── counts_degs.R         # 差异表达分析（Raw Counts：limma-voom / DESeq2 自适应双引擎）
 │   │   ├── TPM_degs.R            # 差异表达分析（TPM / 连续表达矩阵：标准 limma）
 │   │   ├── function_plot.R       # 统一主题 my_theme + 火山图
-│   │   ├── function_pca.R        # PCA 主成分分析散点图
+│   │   ├── function_pca.R        # PCA 散点图（两组 / 多组自适应配色）
 │   │   ├── function_heatmap.R    # 差异基因热图（ComplexHeatmap 封装，支持分组切分）
 │   │   ├── function_enrichment.R # 富集分析（GO / KEGG × ORA / GSEA + 绘图）
-│   │   └── function_wgcna.R      # WGCNA 加权共表达网络 + 模块-性状相关性
+│   │   ├── function_wgcna.R      # WGCNA 加权共表达网络 + 模块-性状相关性
+│   │   ├── function_ml.R         # 机器学习（tidymodels / mlr3 双后端 + 独立测试集评估）
+│   │   ├── README_ml.md          # 机器学习模块详细文档
+│   │   └── tests/test-ml.R       # 机器学习模块 testthat 测试
 │   ├── datas/                    # 原始输入数据（不上传 Git）
-│   ├── dir_temp/                 # 测试 / 工作脚本（不上传 Git）
-│   └── main.R                    # 主入口（待完善）
+│   ├── main.R                    # 主入口（一键跑通全流程，结果自动落盘）
+│   └── test.R                    # 分步调试脚本（手动逐段运行）
 ├── Results/                      # 分析结果输出（不上传 Git）
-│   ├── Degs/
-│   ├── Enrichment/
-│   ├── WGCNA/
-│   └── ML/
+│   ├── Degs/                     # deg_table.csv、deg_summary.csv、volcano、heatmap
+│   ├── QC/                       # pca
+│   ├── Enrichment/               # GO / KEGG × ORA / GSEA 结果表与气泡图
+│   ├── WGCNA/                    # 模块划分、模块-性状相关性与热图
+│   ├── ML/                       # 每次运行独立子目录（指标、预测、模型 RDS）
+│   └── session_info.txt          # 运行配置 + sessionInfo()
 ├── .gitignore
 └── README.md
 ```
+
+---
+
+## 一键运行（推荐入口）
+
+主入口 `R/main.R` 已参数化，不依赖任何绝对路径，运行后自动把结果写入 `Results/`：
+
+```sh
+# 默认：R/datas 输入，Results/ 输出，sepsis vs healthy
+Rscript R/main.R
+
+# 自定义输入/输出、分组与阈值，并跳过重计算步骤
+Rscript R/main.R \
+  --data-dir=R/datas --out-dir=Results \
+  --case=sepsis --control=healthy \
+  --covariates=Age,Gender \
+  --logfc=1.5 --pval=0.05 --pval-type=padj \
+  --skip=wgcna,ml
+
+# 查看全部参数
+Rscript R/main.R --help
+```
+
+`--skip` 支持 `pca`、`heatmap`、`enrichment`、`kegg`、`wgcna`、`ml`，用于跳过
+耗时步骤（WGCNA / ML）或依赖在线 REST API 的步骤（KEGG）。KEGG 网络失败时只会
+告警，不会中断整条流程。
+
+**结果输出结构：**
+
+| 目录 | 内容 |
+| :--- | :--- |
+| `Results/Degs/` | `deg_table.csv`（全基因差异表）、`deg_summary.csv`、`volcano.pdf/png`、`heatmap.pdf/png` |
+| `Results/QC/` | `pca.pdf/png` |
+| `Results/Enrichment/` | `go_ora_table.csv`、`gsea_go_table.csv`、`kegg_ora_table.csv`、`gsea_kegg_table.csv` 及对应 `*_dot.pdf/png` |
+| `Results/WGCNA/` | `module_colors.csv`、`module_trait_cor.csv`、`module_trait_pval.csv`、`module_trait.pdf/png` |
+| `Results/ML/` | 每次运行独立子目录：模型指标、预测、划分、`fitted_model.rds`、`ml_result.rds`、ROC/校准/DCA 图 |
+| `Results/session_info.txt` | 本次运行配置 + `sessionInfo()`，用于复现 |
+
+> 单独调用各模块函数时不会自动落盘（函数只返回对象），需要自行 `write.csv()` / `ggsave()`。
 
 ---
 
@@ -48,8 +92,8 @@ Rebuild/
 source("R/functions/gene_find.R")
 
 info <- query_gene_info(
-  genes     = exp_count$ensembl_gene_id,
-  from_type = "ENSEMBL",
+  genes     = exp_count$symbol,   # 当前数据为 Symbol；若为 Ensembl ID 则传 exp_count$ensembl_gene_id
+  from_type = "SYMBOL",           # 或 "ENSEMBL"
   species   = "auto",
   engine    = "offline"
 )
@@ -174,28 +218,32 @@ p_volcano
 
 ---
 
-### 5. `function_pca.R` — PCA 主成分分析散点图
+### 5. `function_pca.R` — PCA 主成分分析散点图（两组 / 多组通用）
 
 - 沿用火山图统一视觉风格（`shape = 21` 白边半透明圆点、零点虚线参考线、`my_theme` 主题）
 - 自动对齐 `exp_mat` 与 `sample_info$Sample_ID`，并过滤零方差 / `NA` 基因
 - 坐标轴自动标注 `PC1`、`PC2` 方差解释率
-- 默认配色直接暴露在函数签名中：`group_colors = c("control" = "#00468BB2", "case" = "#ED0000B2")`
+- **单函数覆盖两组与多组**：分组从数据自动推断，不再需要单独的 `plot_pca_multi()`
+  （旧调用仍可用，但会提示已合并）
+- 配色规则：
+  - `group_colors = NULL` 且两组：沿用 control 蓝 `#00468BB2` / case 红 `#ED0000B2` 约定
+  - `group_colors = NULL` 且多组：自动 `hcl.colors()` 配色
+  - 自定义命名向量（键为真实组名）优先；无名向量按分组顺序依次赋色（长度须与组数一致）
+  - 兼容旧写法：以 `control` / `case` 为占位键的命名向量会被映射到真实组名
+- `case` / `control` 现在默认为 `NULL`：仅用于确定两组时的默认配色与排序，多组时忽略
 - 支持 `show_ellipse = TRUE`（95% 置信椭圆）与 `top_n_var`（仅用高变基因计算 PCA）
 
 ```r
 source("R/functions/function_pca.R")
 
-p_pca <- plot_pca(
-  exp_mat      = exp_cpm_log1p,
-  sample_info  = sample_info,
-  group_col    = "Groups",
-  case         = "sepsis",
-  control      = "healthy",
-  top_n_var    = NULL,          # 可选，如 5000 表示取方差前 5000 个基因
-  show_ellipse = TRUE,
-  title        = "PCA: Sepsis vs Healthy"
+# 两组（沿用红蓝默认配色，control 在前）
+p_pca <- plot_pca(exp_cpm_log1p, sample_info, case = "sepsis", control = "healthy")
+
+# 多组（自动配色，或显式指定每组颜色）
+p_pca_multi <- plot_pca(
+  exp_cpm_log1p, sample_info,
+  group_colors = c("healthy" = "#00468BB2", "sepsis" = "#ED0000B2", "ICU" = "grey60")
 )
-p_pca
 ```
 
 ---
@@ -303,6 +351,38 @@ plot_module_trait(wgcna_res, title = "WGCNA Module-Trait Relationships")
 
 ---
 
+### 9. `function_ml.R` — 机器学习诊断模型（tidymodels / mlr3）
+
+二分类建模模块，输入为 log 转换后的基因 × 样本矩阵，支持 11 种算法与两个后端。
+
+- **独立 holdout + 训练集内 CV 调参**：分层划分训练/测试集，测试集只评估最终选中的模型
+- **折内特征筛选**：`feature_selector(expr_data, sample_info)` 只接收训练样本，避免全队列 DEG/WGCNA 泄漏
+- 显式拒绝旧的 `deg_res` / `wgcna_res` 入参；`candidate_genes` 仅用于外部独立固定的基因列表
+- 模型可保存为 RDS 并跨会话预测，`predict_machine_learning()` 返回 Case 概率与原始分组名
+- 输出 ROC、校准曲线、DCA、单基因 ROC（探索性）、可选 SHAP
+- 明确说明：`Train_CV` 的 `auc` 用于模型选择，存在选择偏差；`test_auc` 才是保留测试集结果，且**不是嵌套 CV**
+
+```r
+source("R/functions/function_ml.R")
+
+ml_res <- run_machine_learning(
+  expr_data     = exp_cpm_log1p,
+  sample_info   = sample_info,
+  model_type    = "tidymodels",     # 或 "mlr3"
+  models        = c("elastic_net", "random_forest", "svm_rbf"),
+  case_group    = "sepsis",
+  control_group = "healthy",
+  out_dir       = "Results/ML",
+  seed          = 42
+)
+ml_res$test_auc
+```
+
+完整参数、算法/引擎对照表、依赖安装、DEG/WGCNA 接入示例与已知环境限制见
+`R/functions/README_ml.md`。
+
+---
+
 ## ⚠️ 编码规范与已知注意事项
 
 ### 1. `select()` 函数命名冲突（Bioconductor vs dplyr）
@@ -374,20 +454,31 @@ BiocManager::install(c(
 ))
 ```
 
+### 机器学习额外依赖
+
+`function_ml.R` 只加载所选后端与算法需要的包，安装清单见
+`R/functions/README_ml.md`（最小集合：`rsample`、`pROC`，默认三算法另需
+`recipes`、`parsnip`、`workflows`、`glmnet`、`ranger`、`kernlab`）。
+
 ---
 
 ## 数据输入规范
 
 | 文件 | 格式要求 |
 | :--- | :--- |
-| `exp_count.csv` | 行名为 Gene Symbol，列名为样本 ID，值为非负整数 |
+| `exp_count.csv` | **首列名为 `symbol`**（基因 Symbol，须唯一），其余各列为样本 ID，值为非负整数 counts |
 | `sample_info.csv` | 必须包含 `Sample_ID`、`Groups` 列；可含 `Age`、`Gender` 等协变量列 |
+
+> `R/main.R` 会把首列当作基因 ID、其余列当作样本，并自动对齐 `Sample_ID`；
+> 若第一列不是基因名或存在重复基因名，会直接报错。
 
 ---
 
 ## 快速上手
 
-完整流程见 `R/dir_temp/test.R`，核心步骤：
+**推荐**：直接运行主入口（见上文「一键运行」）。
+
+分步调试见 `R/test.R`，核心步骤：
 
 ```r
 rm(list = ls())
@@ -430,4 +521,10 @@ wgcna_res <- run_wgcna(exp_cpm_log1p, sample_info,
                        case = "sepsis", control = "healthy",
                        trait_cols = c("Age", "Gender"))
 plot_module_trait(wgcna_res)
+
+# 6. 机器学习诊断模型（参数与依赖详见 R/functions/README_ml.md）
+ml_res <- run_machine_learning(exp_cpm_log1p, sample_info,
+                               case_group = "sepsis", control_group = "healthy",
+                               out_dir = "Results/ML")
+ml_res$test_auc
 ```
