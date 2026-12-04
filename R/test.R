@@ -117,12 +117,13 @@ plot_module_trait(wgcna_res, title = "WGCNA Module-Trait Relationships (sepsis v
 # 注：第 2 步已自动 source functions/function_ml.R，无需再外部 source 或依赖 yaml
 set.seed(42)
 
-# 方式 A（推荐）：联合差异基因 sig_genes 与 WGCNA 关键模块基因（DEGs ∩ WGCNA）
+# 方式 A：训练折内筛选 + 后端切换；完整用法见 functions/README_ml.md
 ml_res <- run_machine_learning(
   expr_data     = log2cpm_mat,      # 已 log2 处理好的矩阵（行=基因，列=样本）
   sample_info   = sample_info,      # 临床分组表
-  deg_res       = list(sig_genes = sig_genes),
-  wgcna_res     = wgcna_res,        # 若不做 WGCNA，传 NULL 即可
+  model_type    = "tidymodels",     # 或 "mlr3"
+  models        = c("elastic_net", "random_forest", "svm_rbf"),
+  seed          = 42,
   sample_col    = "Sample_ID",
   group_col     = "Groups",
   case_group    = "sepsis",
@@ -130,11 +131,11 @@ ml_res <- run_machine_learning(
   out_dir       = file.path(path_origin, "dir_temp", "results_ml")
 )
 
-# 方式 B：直接传入自定义候选基因列表（如仅用 sig_genes 或手动指定基因）
+# 方式 B：只传独立研究事先固定的基因列表；同队列 DEG/WGCNA 请使用训练折内 feature_selector
 # ml_res <- run_machine_learning(
 #   expr_data       = log2cpm_mat,
 #   sample_info     = sample_info,
-#   candidate_genes = sig_genes,
+#   candidate_genes = external_gene_panel,
 #   sample_col      = "Sample_ID",
 #   group_col       = "Groups",
 #   case_group      = "sepsis",
@@ -142,14 +143,12 @@ ml_res <- run_machine_learning(
 #   out_dir         = file.path(path_origin, "dir_temp", "results_ml")
 # )
 
-# 方式 C：已有最终生物标志物，跳过特征筛选，直接跑 10 种诊断模型对比 + ROC/校准/DCA/SHAP
-# biomarkers <- ml_res$biomarkers
-# X_bio <- t(log2cpm_mat[biomarkers, , drop = FALSE])
-# Y_bin <- as.numeric(sample_info$Groups[match(rownames(X_bio), sample_info$Sample_ID)] == "sepsis")
-# diag_res <- run_diagnostic_modeling(X_bio, Y_bin, out_dir = file.path(path_origin, "dir_temp", "results_ml"))
+# 方式 C：直接用保存的完整模型预测新样本，不重新筛选或训练。
+# model <- readRDS(file.path(ml_res$output_dir, "fitted_model.rds"))
+# new_predictions <- predict_machine_learning(model, new_log2cpm_mat)
 
 # 查看最终筛选的标志物与各诊断模型性能汇总
-cat(">>> 共识标志物:", paste(ml_res$biomarkers, collapse = ", "), "\n")
-cat(">>> 最优诊断模型:", ml_res$best_model, "| CV AUC =", ml_res$auc, "\n")
+cat(">>> 最终模型输入基因:", paste(ml_res$features, collapse = ", "), "\n")
+cat(">>> 最优诊断模型:", ml_res$best_model, "| 训练 CV AUC =", ml_res$auc, "| 独立测试 AUC =", ml_res$test_auc, "\n")
 print(ml_res$diagnostic_metrics)
 

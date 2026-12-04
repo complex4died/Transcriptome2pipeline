@@ -1,519 +1,454 @@
-# ==============================================================================
-# Module 04: Machine Learning Feature Selection & Diagnostic Modeling (R)
-# ==============================================================================
+# Binary transcriptomic classification. See README_ml.md for examples and migration.
+# No packages are attached when this file is sourced.
 
-suppressPackageStartupMessages({
-  library(dplyr)
-  library(ggplot2)
-  library(glmnet)
-  library(randomForest)
-  library(pROC)
-})
-
-#' Extract key module genes from Rebuild/R run_wgcna() output
-extract_wgcna_key_genes <- function(wgcna_res, trait_col = NULL) {
-  if (is.null(wgcna_res)) return(character(0))
-  if (!is.null(wgcna_res$key_module_genes)) return(wgcna_res$key_module_genes)
-
-  if (!is.null(wgcna_res$module_trait_cor) && !is.null(wgcna_res$module_colors) && !is.null(wgcna_res$dat_expr)) {
-    cor_mat <- wgcna_res$module_trait_cor
-    col_idx <- if (!is.null(trait_col) && trait_col %in% colnames(cor_mat)) trait_col else 1
-    cor_vec <- cor_mat[, col_idx]
-    # Exclude grey module if other modules exist
-    non_grey <- setdiff(names(cor_vec), "MEgrey")
-    if (length(non_grey) > 0) cor_vec <- cor_vec[non_grey]
-    best_me <- names(which.max(abs(cor_vec)))
-    best_color <- sub("^ME", "", best_me)
-    gene_names <- colnames(wgcna_res$dat_expr)
-    return(gene_names[wgcna_res$module_colors == best_color])
-  }
-  character(0)
+.ml_require <- function(packages) {
+  missing <- packages[!vapply(packages, requireNamespace, logical(1), quietly = TRUE)]
+  if (length(missing)) stop("Install required packages: ", paste(missing, collapse = ", "), call. = FALSE)
 }
 
-#' Run Machine Learning Feature Selection (LASSO, RF, SVM, XGBoost) & Diagnostic Modeling
-#'
-#' @param expr_data Either a log2 expression matrix (genes x samples) OR a list(norm_expr = ..., meta = ...)
-#' @param sample_info Sample metadata data.frame (optional if expr_data is a list with $meta)
-#' @param candidate_genes Optional character vector of candidate genes (e.g. DEGs or DEGs ∩ WGCNA)
-#' @param deg_res Optional output from run_deg() (used if candidate_genes is NULL)
-#' @param wgcna_res Optional output from run_wgcna() (used to intersect with DEGs if candidate_genes is NULL)
-#' @param sample_col Sample ID column name in sample_info (default "Sample_ID")
-#' @param group_col Group column name in sample_info (default "Groups")
-#' @param case_group Positive/case group name (default "sepsis")
-#' @param control_group Control/baseline group name (default "healthy")
-#' @param out_dir Output directory for tables and PDF plots (default "results_ml")
-#' @param train_ratio Stratified train split ratio (default 0.7)
-#' @param cv_folds K-fold cross-validation folds (default 5)
-#' @param top_features_per_algo Top N features from RF/SVM/XGBoost (default 10)
-#' @param diagnostic_models Character vector of diagnostic models to benchmark
-#' @param cfg Optional YAML config list (overrides defaults if provided)
-#' @return A list with candidate_genes, lasso_genes, rf_genes, svm_genes, xgb_genes, biomarkers, auc, best_model, diagnostic_metrics
-run_machine_learning <- function(
-    expr_data,
-    sample_info = NULL,
-    candidate_genes = NULL,
-    deg_res = NULL,
-    wgcna_res = NULL,
-    sample_col = "Sample_ID",
-    group_col = "Groups",
-    case_group = "sepsis",
-    control_group = "healthy",
-    out_dir = "results_ml",
-    train_ratio = 0.7,
-    cv_folds = 5,
-    top_features_per_algo = 10,
-    diagnostic_models = c("logistic", "ridge", "elastic_net", "random_forest",
-                          "svm_rbf", "lda", "naive_bayes", "knn", "mlp", "xgboost"),
-    plot_individual_roc = TRUE,
-    plot_calibration = TRUE,
-    plot_dca = TRUE,
-    plot_shap = TRUE,
-    cfg = NULL
-) {
-  message(">>> [04_ml] Starting Machine Learning Feature Selection & Diagnostic Modeling...")
-
-  # Support passing cfg list as in Transcriptome2Reset
-  if (!is.null(cfg)) {
-    if (!is.null(cfg$output$subdirs$ml)) out_dir <- cfg$output$subdirs$ml
-    if (!is.null(cfg$data$sample_col)) sample_col <- cfg$data$sample_col
-    if (!is.null(cfg$data$group_col)) group_col <- cfg$data$group_col
-    if (!is.null(cfg$data$case_group)) case_group <- cfg$data$case_group
-    if (!is.null(cfg$data$control_group)) control_group <- cfg$data$control_group
-    if (!is.null(cfg$ml$train_ratio)) train_ratio <- cfg$ml$train_ratio
-    if (!is.null(cfg$ml$cv_folds)) cv_folds <- cfg$ml$cv_folds
-    if (!is.null(cfg$ml$top_features_per_algo)) top_features_per_algo <- cfg$ml$top_features_per_algo
-    if (!is.null(cfg$ml$diagnostic_models)) diagnostic_models <- cfg$ml$diagnostic_models
-    if (!is.null(cfg$ml$plot_individual_roc)) plot_individual_roc <- cfg$ml$plot_individual_roc
-    if (!is.null(cfg$ml$plot_calibration)) plot_calibration <- cfg$ml$plot_calibration
-    if (!is.null(cfg$ml$plot_dca)) plot_dca <- cfg$ml$plot_dca
-    if (!is.null(cfg$ml$plot_shap)) plot_shap <- cfg$ml$plot_shap
+.ml_matrix <- function(x) {
+  x <- as.matrix(x)
+  if (!is.numeric(x) || !length(x) || any(!is.finite(x)))
+    stop("Expression data must be a nonempty numeric matrix with finite values.")
+  for (ids in list(rownames(x), colnames(x))) {
+    if (is.null(ids) || anyNA(ids) || any(!nzchar(ids)) || anyDuplicated(ids))
+      stop("Expression gene and sample names must be nonempty and unique.")
   }
+  x
+}
 
-  dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
+.ml_scalar <- function(x, name, lower, upper = Inf, integer = FALSE) {
+  if (!is.numeric(x) || length(x) != 1L || !is.finite(x) || x < lower || x > upper ||
+      (integer && x != floor(x))) stop("Invalid ", name, ".")
+}
 
-  # Unpack expr_data (accepts matrix directly or list(norm_expr, meta))
-  if (is.list(expr_data) && !is.data.frame(expr_data) && !is.null(expr_data$norm_expr)) {
-    norm_expr <- as.matrix(expr_data$norm_expr)
-    meta <- if (!is.null(sample_info)) as.data.frame(sample_info) else as.data.frame(expr_data$meta)
+.ml_rng <- function() {
+  if (exists(".Random.seed", envir = .GlobalEnv, inherits = FALSE))
+    get(".Random.seed", envir = .GlobalEnv) else NULL
+}
+
+.ml_restore_rng <- function(state) {
+  if (is.null(state)) {
+    if (exists(".Random.seed", envir = .GlobalEnv, inherits = FALSE)) rm(".Random.seed", envir = .GlobalEnv)
+  } else assign(".Random.seed", state, envir = .GlobalEnv)
+}
+
+#' Default, deliberately small tuning grids; each row is one candidate.
+ml_default_grid <- function(model) {
+  switch(model,
+    logistic = data.frame(.config = 1L),
+    lda = data.frame(.config = 1L),
+    naive_bayes = data.frame(laplace = c(0, 1)),
+    knn = data.frame(neighbors = c(3L, 5L)),
+    mlp = data.frame(hidden_units = c(3L, 5L), penalty = 0.01, epochs = 200L),
+    lasso = data.frame(penalty = c(0.01, 0.1, 1)),
+    ridge = data.frame(penalty = c(0.01, 0.1, 1)),
+    elastic_net = expand.grid(penalty = c(0.01, 0.1, 1), mixture = c(0.25, 0.75)),
+    random_forest = data.frame(trees = 500L, min_n = c(2L, 5L)),
+    svm_rbf = expand.grid(cost = c(0.1, 1, 10), rbf_sigma = c(0.01, 0.1)),
+    xgboost = data.frame(trees = 100L, tree_depth = c(2L, 4L), learn_rate = 0.05),
+    stop("Unsupported model: ", model))
+}
+
+.ml_grid <- function(model, grid) {
+  defaults <- ml_default_grid(model)
+  if (is.null(grid)) return(defaults)
+  if (!is.data.frame(grid) || !nrow(grid) || anyDuplicated(names(grid)) ||
+      any(!names(grid) %in% c(names(defaults), if (model == "random_forest") "mtry")))
+    stop("Invalid tuning_grid for ", model, "; see ml_default_grid().")
+  for (nm in setdiff(names(defaults), names(grid))) grid[[nm]] <- defaults[[nm]][1]
+  for (nm in names(grid)) {
+    values <- grid[[nm]]
+    if (!is.numeric(values) || anyNA(values) || any(!is.finite(values)) ||
+        (if (nm %in% c("mixture", "laplace")) any(values < 0) else any(values <= 0)) || (nm %in% c("mixture", "learn_rate") && any(values > 1)) ||
+        (nm %in% c("trees", "tree_depth", "min_n", "mtry", "neighbors", "hidden_units", "epochs") && any(values != floor(values))))
+      stop("Invalid tuning parameter ", nm, " for ", model, ".")
+  }
+  grid
+}
+
+.ml_dependencies <- function(backend, models, shap = FALSE) {
+  packages <- c("rsample", "pROC")
+  packages <- c(packages, if (backend == "tidymodels") c("recipes", "parsnip", "workflows")
+              else c("mlr3", "mlr3learners", "mlr3pipelines"))
+  if (any(models %in% c("lasso", "ridge", "elastic_net"))) packages <- c(packages, "glmnet")
+  if ("random_forest" %in% models) packages <- c(packages, "ranger")
+  if ("svm_rbf" %in% models) packages <- c(packages, if (backend == "tidymodels") "kernlab" else "e1071")
+  if ("xgboost" %in% models) packages <- c(packages, "xgboost")
+  if (any(models %in% c("lda", "naive_bayes")) && backend == "tidymodels") packages <- c(packages, "discrim")
+  if ("lda" %in% models) packages <- c(packages, "MASS")
+  if ("naive_bayes" %in% models) packages <- c(packages, if (backend == "tidymodels") "naivebayes" else "e1071")
+  if ("knn" %in% models) packages <- c(packages, "kknn")
+  if ("mlp" %in% models) packages <- c(packages, "nnet")
+  if (shap) packages <- c(packages, "fastshap")
+  .ml_require(unique(packages))
+  if (backend == "mlr3" && "xgboost" %in% models &&
+      utils::packageVersion("mlr3learners") >= "0.16.0" && utils::packageVersion("xgboost") < "3.2.0.1")
+    stop("mlr3learners >= 0.16.0 requires xgboost >= 3.2.0.1. Update xgboost or omit that model; no fallback is performed.")
+}
+
+.ml_features <- function(x, meta, selector, max_features) {
+  genes <- rownames(x)
+  if (!is.null(selector)) {
+    genes <- selector(expr_data = x, sample_info = meta)
+    if (!is.character(genes) || !length(genes) || anyNA(genes) || anyDuplicated(genes) ||
+        any(!genes %in% rownames(x)))
+      stop("feature_selector must return unique gene names present in its training matrix.")
+  }
+  variances <- apply(x[genes, , drop = FALSE], 1L, stats::var)
+  genes <- genes[is.finite(variances) & variances > 0]
+  if (!length(genes)) stop("No nonconstant training features remain.")
+  if (!is.null(max_features)) genes <- head(genes[order(-variances[genes], genes)], max_features)
+  genes
+}
+
+.ml_frame <- function(x, genes) {
+  df <- as.data.frame(t(x[genes, , drop = FALSE]), check.names = FALSE)
+  # Stable synthetic names preserve symbols such as IL-6 / IL.6 without collisions.
+  names(df) <- paste0("feature_", seq_along(genes))
+  df
+}
+
+.ml_fit <- function(x, y, genes, backend, model, params, seed) {
+  set.seed(seed)
+  train <- .ml_frame(x, genes)
+  train$.outcome <- factor(y, levels = c("Control", "Case"))
+  if (model %in% c("lasso", "ridge", "elastic_net") && length(genes) < 2L)
+    stop("glmnet requires at least two nonconstant training features.")
+  if (model == "random_forest") {
+    if (is.null(params$mtry)) params$mtry <- max(1L, floor(sqrt(length(genes))))
+    if (params$mtry > length(genes)) stop("mtry exceeds the number of selected features.")
+  }
+  alpha <- switch(model, lasso = 1, ridge = 0, elastic_net = params$mixture, NULL)
+  if (backend == "tidymodels") {
+    spec <- switch(model,
+      lda = parsnip::set_engine(parsnip::discrim_linear(), "MASS"),
+      naive_bayes = parsnip::set_engine(parsnip::naive_Bayes(Laplace = params$laplace), "naivebayes"),
+      knn = parsnip::set_engine(parsnip::nearest_neighbor(neighbors = params$neighbors, weight_func = "rectangular"), "kknn", scale = FALSE),
+      mlp = parsnip::set_engine(parsnip::mlp(hidden_units = params$hidden_units, penalty = params$penalty,
+        epochs = params$epochs), "nnet", trace = FALSE, MaxNWts = 10000),
+      logistic = parsnip::set_engine(parsnip::logistic_reg(), "glm"),
+      lasso =, ridge =, elastic_net = parsnip::set_engine(
+        parsnip::logistic_reg(penalty = params$penalty, mixture = alpha), "glmnet", standardize = FALSE),
+      random_forest = parsnip::set_engine(parsnip::rand_forest(
+        mtry = params$mtry, trees = params$trees, min_n = params$min_n),
+        "ranger", num.threads = 1, seed = seed),
+      svm_rbf = parsnip::set_engine(parsnip::svm_rbf(cost = params$cost, rbf_sigma = params$rbf_sigma),
+                                   "kernlab", scaled = FALSE),
+      xgboost = parsnip::set_engine(parsnip::boost_tree(trees = params$trees,
+        tree_depth = params$tree_depth, learn_rate = params$learn_rate), "xgboost", nthread = 1, verbose = 0))
+    spec <- parsnip::set_mode(spec, "classification")
+    recipe <- recipes::recipe(.outcome ~ ., data = train)
+    recipe <- recipes::step_normalize(recipe, recipes::all_numeric_predictors())
+    workflow <- workflows::add_recipe(workflows::workflow(), recipe)
+    workflow <- workflows::add_model(workflow, spec)
+    fitted <- parsnip::fit(workflow, data = train)
   } else {
-    norm_expr <- as.matrix(expr_data)
-    if (is.null(sample_info)) stop("sample_info must be provided when expr_data is a matrix.")
-    meta <- as.data.frame(sample_info)
+    learner <- switch(model,
+      lda = mlr3::lrn("classif.lda", predict_type = "prob"),
+      naive_bayes = mlr3::lrn("classif.naive_bayes", predict_type = "prob", laplace = params$laplace),
+      knn = mlr3::lrn("classif.kknn", predict_type = "prob", k = params$neighbors, kernel = "rectangular", scale = FALSE),
+      mlp = mlr3::lrn("classif.nnet", predict_type = "prob", size = params$hidden_units, decay = params$penalty,
+        maxit = params$epochs, trace = FALSE, MaxNWts = 10000),
+      logistic = mlr3::lrn("classif.log_reg", predict_type = "prob"),
+      lasso =, ridge =, elastic_net = mlr3::lrn("classif.glmnet", predict_type = "prob",
+        alpha = alpha, s = params$penalty, standardize = FALSE),
+      random_forest = mlr3::lrn("classif.ranger", predict_type = "prob", mtry = params$mtry,
+        num.trees = params$trees, min.node.size = params$min_n, num.threads = 1, seed = seed),
+      svm_rbf = mlr3::lrn("classif.svm", predict_type = "prob", kernel = "radial", type = "C-classification",
+        cost = params$cost, gamma = params$rbf_sigma, scale = FALSE),
+      xgboost = mlr3::lrn("classif.xgboost", predict_type = "prob", nrounds = params$trees,
+        max_depth = params$tree_depth, eta = params$learn_rate, nthread = 1))
+    graph <- mlr3pipelines::po("scale")
+    graph <- mlr3pipelines::`%>>%`(graph, learner)
+    fitted <- mlr3pipelines::GraphLearner$new(graph)
+    task <- mlr3::TaskClassif$new("expression", backend = train, target = ".outcome", positive = "Case")
+    fitted$train(task)
   }
-
-  # Align samples between norm_expr and meta
-  common_samples <- intersect(colnames(norm_expr), meta[[sample_col]])
-  if (length(common_samples) == 0) {
-    stop("No overlapping sample IDs between expression matrix columns and sample_info$", sample_col)
-  }
-  norm_expr <- norm_expr[, common_samples, drop = FALSE]
-  meta <- meta[match(common_samples, meta[[sample_col]]), , drop = FALSE]
-
-  # 1. Determine Candidate Genes
-  if (is.null(candidate_genes) || length(candidate_genes) == 0) {
-    deg_genes <- character(0)
-    if (!is.null(deg_res)) {
-      if (!is.null(deg_res$sig_genes)) deg_genes <- deg_res$sig_genes
-      else if (!is.null(deg_res$table) && exists("get_sig_genes")) deg_genes <- get_sig_genes(deg_res$table, direction = "both")
-    }
-    wgcna_genes <- extract_wgcna_key_genes(wgcna_res, trait_col = group_col)
-
-    message(sprintf("DEG significant genes: %d | WGCNA key module genes: %d",
-                    length(deg_genes), length(wgcna_genes)))
-
-    if (length(deg_genes) > 0 && length(wgcna_genes) > 0) {
-      candidate_genes <- intersect(deg_genes, wgcna_genes)
-      message(sprintf("Intersection (DEGs ∩ WGCNA): %d genes.", length(candidate_genes)))
-    }
-    if (length(candidate_genes) < 3) {
-      if (length(deg_genes) >= 3) {
-        candidate_genes <- deg_genes[1:min(100, length(deg_genes))]
-      } else {
-        warning("Fewer than 3 candidate genes available. Using top 50 variance genes.")
-        candidate_genes <- names(sort(apply(norm_expr, 1, var), decreasing = TRUE))[1:min(50, nrow(norm_expr))]
-      }
-    }
-  }
-
-  candidate_genes <- intersect(candidate_genes, rownames(norm_expr))
-  message(sprintf("Final candidate feature set size: %d genes.", length(candidate_genes)))
-  write.csv(data.frame(gene_symbol = candidate_genes),
-            file.path(out_dir, "candidate_genes_input.csv"), row.names = FALSE, quote = FALSE)
-
-  # 2. Prepare Feature Matrix X and Target Y
-  X <- t(norm_expr[candidate_genes, , drop = FALSE])
-  Y_raw <- as.character(meta[[group_col]])
-  keep_idx <- Y_raw %in% c(case_group, control_group)
-  if (sum(keep_idx) < length(Y_raw)) {
-    warning(sprintf("Filtered out %d samples not matching '%s' or '%s'.",
-                    length(Y_raw) - sum(keep_idx), case_group, control_group))
-    X <- X[keep_idx, , drop = FALSE]
-    Y_raw <- Y_raw[keep_idx]
-  }
-  Y_bin <- as.numeric(Y_raw == case_group)
-  Y_factor <- factor(ifelse(Y_bin == 1, "Case", "Control"), levels = c("Control", "Case"))
-
-  # 3. Algorithm 1: LASSO
-  message("Running LASSO (glmnet) with cross-validation...")
-  cv_lasso <- tryCatch({
-    glmnet::cv.glmnet(x = as.matrix(X), y = Y_bin, family = "binomial", alpha = 1, nfolds = cv_folds)
-  }, error = function(e) {
-    warning("LASSO cv.glmnet error: ", e$message)
-    NULL
-  })
-
-  lasso_genes <- character(0)
-  if (!is.null(cv_lasso)) {
-    lasso_pdf <- file.path(out_dir, "lasso_cv_trajectory.pdf")
-    pdf(lasso_pdf, width = 6.5, height = 5)
-    plot(cv_lasso)
-    title("LASSO Cross-Validation Lambda Selection", line = 2.5)
-    dev.off()
-
-    coef_min <- coef(cv_lasso, s = "lambda.min")
-    coef_df <- data.frame(gene_symbol = rownames(coef_min), coefficient = as.numeric(coef_min)) %>%
-      dplyr::filter(gene_symbol != "(Intercept)" & coefficient != 0) %>%
-      dplyr::arrange(desc(abs(coefficient)))
-    lasso_genes <- coef_df$gene_symbol
-    write.csv(coef_df, file.path(out_dir, "lasso_selected_genes.csv"), row.names = FALSE, quote = FALSE)
-    message(sprintf("LASSO selected %d non-zero feature genes at lambda.min.", length(lasso_genes)))
-  }
-
-  # 4. Algorithm 2: Random Forest
-  message("Running Random Forest for feature importance ranking...")
-  rf_model <- tryCatch({
-    randomForest::randomForest(x = as.data.frame(X), y = Y_factor, ntree = 500, importance = TRUE)
-  }, error = function(e) {
-    warning("Random Forest error: ", e$message)
-    NULL
-  })
-
-  rf_genes <- character(0)
-  if (!is.null(rf_model)) {
-    imp <- randomForest::importance(rf_model)
-    imp_col <- if ("MeanDecreaseGini" %in% colnames(imp)) "MeanDecreaseGini" else colnames(imp)[1]
-    rf_imp_df <- data.frame(gene_symbol = rownames(imp), importance = imp[, imp_col]) %>%
-      dplyr::arrange(desc(importance))
-    top_k <- min(top_features_per_algo, nrow(rf_imp_df))
-    rf_genes <- rf_imp_df$gene_symbol[1:top_k]
-    write.csv(rf_imp_df, file.path(out_dir, "random_forest_importance.csv"), row.names = FALSE, quote = FALSE)
-
-    p_rf <- ggplot(rf_imp_df[1:top_k, ], aes(x = reorder(gene_symbol, importance), y = importance)) +
-      geom_bar(stat = "identity", fill = "#00468BB2", width = 0.65) +
-      coord_flip() +
-      labs(title = sprintf("Top %d Random Forest Features", top_k), x = "Gene Symbol", y = imp_col) +
-      theme_bw(base_size = 11) +
-      theme(plot.title = element_text(hjust = 0.5, face = "bold"))
-    ggsave(file.path(out_dir, "random_forest_importance.pdf"), plot = p_rf, width = 6.5, height = 5)
-  }
-
-  # 5. Algorithm 3: Linear SVM
-  svm_genes <- character(0)
-  if (requireNamespace("e1071", quietly = TRUE)) {
-    message("Running Support Vector Machine (Linear SVM) feature ranking...")
-    svm_fit <- tryCatch({
-      e1071::svm(x = as.matrix(X), y = Y_factor, kernel = "linear", scale = TRUE)
-    }, error = function(e) NULL)
-    if (!is.null(svm_fit) && !is.null(svm_fit$coefs)) {
-      weights <- as.vector(t(svm_fit$coefs) %*% svm_fit$SV)
-      names(weights) <- colnames(X)
-      svm_df <- data.frame(gene_symbol = names(weights), weight = abs(weights)) %>%
-        dplyr::arrange(desc(weight))
-      top_k <- min(top_features_per_algo, nrow(svm_df))
-      svm_genes <- svm_df$gene_symbol[1:top_k]
-      write.csv(svm_df, file.path(out_dir, "svm_feature_weights.csv"), row.names = FALSE, quote = FALSE)
-      message(sprintf("SVM ranking selected top %d features.", length(svm_genes)))
-    }
-  }
-
-  # 5b. Algorithm 4: XGBoost Feature Importance
-  xgb_genes <- character(0)
-  if (requireNamespace("xgboost", quietly = TRUE)) {
-    message("Running XGBoost for feature importance ranking...")
-    xgb_fit <- tryCatch({
-      dmat <- xgboost::xgb.DMatrix(data = as.matrix(X), label = Y_bin)
-      xgboost::xgb.train(
-        params = list(objective = "binary:logistic", max_depth = 3, eta = 0.1),
-        data = dmat, nrounds = 50, verbose = 0
-      )
-    }, error = function(e) NULL)
-    if (!is.null(xgb_fit)) {
-      xgb_imp <- tryCatch(xgboost::xgb.importance(feature_names = colnames(X), model = xgb_fit), error = function(e) NULL)
-      if (!is.null(xgb_imp) && nrow(xgb_imp) > 0) {
-        xgb_imp_df <- as.data.frame(xgb_imp) %>%
-          dplyr::rename(gene_symbol = Feature) %>%
-          dplyr::arrange(dplyr::desc(Gain))
-        top_k <- min(top_features_per_algo, nrow(xgb_imp_df))
-        xgb_genes <- xgb_imp_df$gene_symbol[1:top_k]
-        write.csv(xgb_imp_df, file.path(out_dir, "xgboost_feature_importance.csv"), row.names = FALSE, quote = FALSE)
-        p_xgb <- ggplot(xgb_imp_df[1:top_k, ], aes(x = reorder(gene_symbol, Gain), y = Gain)) +
-          geom_bar(stat = "identity", fill = "#E64B35CC", width = 0.65) +
-          coord_flip() +
-          labs(title = sprintf("Top %d XGBoost Features (Gain)", top_k), x = "Gene Symbol", y = "Gain") +
-          theme_bw(base_size = 11) +
-          theme(plot.title = element_text(hjust = 0.5, face = "bold"))
-        ggsave(file.path(out_dir, "xgboost_feature_importance.pdf"), plot = p_xgb, width = 6.5, height = 5)
-      }
-    }
-  }
-
-  # 6. Consensus Biomarkers
-  core_biomarkers <- intersect(lasso_genes, rf_genes)
-  if (length(core_biomarkers) == 0) {
-    core_biomarkers <- unique(c(lasso_genes[1:min(3, length(lasso_genes))],
-                                rf_genes[1:min(3, length(rf_genes))]))
-  }
-  message("=================================================================")
-  message(sprintf(">>> Final Consensus Biomarkers (%d genes): %s",
-                  length(core_biomarkers), paste(core_biomarkers, collapse = ", ")))
-  message("=================================================================")
-  write.csv(data.frame(biomarker = core_biomarkers),
-            file.path(out_dir, "final_consensus_biomarkers.csv"), row.names = FALSE, quote = FALSE)
-
-  # 7. Diagnostic Modeling & Multi-Algorithm Evaluation
-  diag_res <- NULL
-  if (length(core_biomarkers) >= 1) {
-    diag_res <- run_diagnostic_modeling(
-      X_all = X[, core_biomarkers, drop = FALSE],
-      Y_bin = Y_bin,
-      out_dir = out_dir,
-      diagnostic_models = diagnostic_models,
-      train_ratio = train_ratio,
-      cv_folds = cv_folds,
-      plot_individual_roc = plot_individual_roc,
-      plot_calibration = plot_calibration,
-      plot_dca = plot_dca,
-      plot_shap = plot_shap
-    )
-  }
-
-  list(
-    candidate_genes = candidate_genes,
-    lasso_genes = lasso_genes,
-    rf_genes = rf_genes,
-    svm_genes = svm_genes,
-    xgb_genes = xgb_genes,
-    biomarkers = core_biomarkers,
-    auc = if (!is.null(diag_res)) diag_res$best_cv_auc else NA,
-    diagnostic_metrics = if (!is.null(diag_res)) diag_res$metrics else NULL,
-    best_model = if (!is.null(diag_res)) diag_res$best_model else NA
-  )
+  structure(list(backend = backend, algorithm = model, parameters = params,
+                 genes = genes, fit = fitted), class = "rebuild_ml_model")
 }
 
-# ==============================================================================
-# Diagnostic Modeling Helpers
-# ==============================================================================
-
-create_stratified_split <- function(y_bin, train_ratio = 0.7) {
-  idx_pos <- which(y_bin == 1)
-  idx_neg <- which(y_bin == 0)
-  n_train_pos <- max(2, min(length(idx_pos) - 1, floor(length(idx_pos) * train_ratio)))
-  n_train_neg <- max(2, min(length(idx_neg) - 1, floor(length(idx_neg) * train_ratio)))
-  train_idx <- sort(c(sample(idx_pos, n_train_pos), sample(idx_neg, n_train_neg)))
-  list(train = train_idx, test = setdiff(seq_along(y_bin), train_idx))
+.ml_predict <- function(object, x) {
+  df <- .ml_frame(x, object$genes)
+  p <- if (object$backend == "tidymodels") {
+    stats::predict(object$fit, new_data = df, type = "prob")$.pred_Case
+  } else object$fit$predict_newdata(df)$prob[, "Case"]
+  if (length(p) != ncol(x) || any(!is.finite(p)) || any(p < 0 | p > 1))
+    stop("Model returned invalid Case probabilities.")
+  as.numeric(p)
 }
 
-create_stratified_folds <- function(y_bin, k = 5) {
-  k <- max(2, min(k, sum(y_bin == 1), sum(y_bin == 0)))
-  folds <- integer(length(y_bin))
-  for (cls in c(0, 1)) {
-    idx <- sample(which(y_bin == cls))
-    folds[idx] <- rep(seq_len(k), length.out = length(idx))
-  }
-  folds
-}
-
-train_predict_diagnostic_model <- function(model_name, X_train, y_train, X_test) {
-  df_train <- as.data.frame(X_train)
-  df_test <- as.data.frame(X_test)
-  y_factor <- factor(ifelse(y_train == 1, "Case", "Control"), levels = c("Control", "Case"))
-
-  means <- colMeans(X_train)
-  sds <- apply(X_train, 2, sd)
-  sds[is.na(sds) | sds == 0] <- 1
-  X_train_sc <- scale(X_train, center = means, scale = sds)
-  X_test_sc <- scale(X_test, center = means, scale = sds)
-
-  probs <- tryCatch({
-    if (model_name == "logistic") {
-      df_tr <- df_train; df_tr$target <- y_train
-      fit <- suppressWarnings(glm(target ~ ., data = df_tr, family = binomial()))
-      as.numeric(suppressWarnings(predict(fit, newdata = df_test, type = "response")))
-    } else if (model_name %in% c("ridge", "elastic_net")) {
-      if (ncol(X_train_sc) < 2) return(NULL)
-      alpha_val <- if (model_name == "ridge") 0 else 0.5
-      nfolds_inner <- max(3, min(5, sum(y_train == 1), sum(y_train == 0)))
-      fit <- glmnet::cv.glmnet(x = as.matrix(X_train_sc), y = y_train,
-                               family = "binomial", alpha = alpha_val, nfolds = nfolds_inner)
-      as.numeric(predict(fit, newx = as.matrix(X_test_sc), s = "lambda.min", type = "response"))
-    } else if (model_name == "random_forest") {
-      fit <- randomForest::randomForest(x = df_train, y = y_factor, ntree = 500)
-      as.numeric(predict(fit, newdata = df_test, type = "prob")[, "Case"])
-    } else if (model_name == "svm_rbf") {
-      if (!requireNamespace("e1071", quietly = TRUE)) return(NULL)
-      fit <- e1071::svm(x = X_train_sc, y = y_factor, kernel = "radial", probability = TRUE)
-      pred <- predict(fit, newdata = X_test_sc, probability = TRUE)
-      as.numeric(attr(pred, "probabilities")[, "Case"])
-    } else if (model_name == "lda") {
-      if (!requireNamespace("MASS", quietly = TRUE)) return(NULL)
-      fit <- suppressWarnings(MASS::lda(x = X_train_sc, grouping = y_factor))
-      as.numeric(predict(fit, newdata = X_test_sc)$posterior[, "Case"])
-    } else if (model_name == "naive_bayes") {
-      if (!requireNamespace("e1071", quietly = TRUE)) return(NULL)
-      fit <- e1071::naiveBayes(x = df_train, y = y_factor)
-      as.numeric(predict(fit, newdata = df_test, type = "raw")[, "Case"])
-    } else if (model_name == "knn") {
-      if (!requireNamespace("caret", quietly = TRUE)) return(NULL)
-      k_val <- min(5, max(1, floor(nrow(X_train_sc) / 3)))
-      if (k_val %% 2 == 0 && k_val > 1) k_val <- k_val - 1
-      fit <- caret::knn3(x = X_train_sc, y = y_factor, k = k_val)
-      as.numeric(predict(fit, newdata = X_test_sc, type = "prob")[, "Case"])
-    } else if (model_name == "mlp") {
-      if (!requireNamespace("nnet", quietly = TRUE)) return(NULL)
-      df_tr <- as.data.frame(X_train_sc); df_tr$target <- y_factor
-      fit <- nnet::nnet(target ~ ., data = df_tr, size = 4, decay = 0.01, maxit = 300, trace = FALSE)
-      as.numeric(predict(fit, newdata = as.data.frame(X_test_sc), type = "raw"))
-    } else if (model_name == "xgboost") {
-      if (!requireNamespace("xgboost", quietly = TRUE)) return(NULL)
-      dtrain <- xgboost::xgb.DMatrix(data = as.matrix(X_train), label = y_train)
-      dtest <- xgboost::xgb.DMatrix(data = as.matrix(X_test))
-      fit <- xgboost::xgb.train(params = list(objective = "binary:logistic", max_depth = 3, eta = 0.1),
-                                data = dtrain, nrounds = 50, verbose = 0)
-      as.numeric(predict(fit, dtest))
-    } else {
-      NULL
-    }
-  }, error = function(e) {
-    warning(sprintf("Diagnostic model '%s' failed: %s", model_name, e$message))
-    NULL
-  })
-
-  if (!is.null(probs)) probs <- pmin(pmax(probs, 1e-6), 1 - 1e-6)
-  probs
+#' Predict Case probabilities from a returned result or a saved fitted_model.rds.
+#' expr_data must have the same expression units as training, genes x samples.
+predict_machine_learning <- function(object, expr_data, threshold = NULL) {
+  if (inherits(object, "rebuild_ml_result")) object <- object$fitted_model
+  if (!inherits(object, "rebuild_ml_model")) stop("Use a fitted model returned by run_machine_learning().")
+  x <- .ml_matrix(expr_data)
+  absent <- setdiff(object$genes, rownames(x))
+  if (length(absent)) stop("Missing model genes: ", paste(absent, collapse = ", "))
+  if (is.null(threshold)) threshold <- object$threshold
+  .ml_scalar(threshold, "threshold", 0, 1)
+  .ml_dependencies(object$backend, object$algorithm)
+  rng <- .ml_rng(); on.exit(.ml_restore_rng(rng), add = TRUE)
+  p <- .ml_predict(object, x)
+  data.frame(sample_id = colnames(x), pred_prob = p,
+             pred_class = ifelse(p >= threshold, object$case_group, object$control_group),
+             stringsAsFactors = FALSE)
 }
 
 compute_diagnostic_metrics <- function(y_true, probs, threshold = 0.5) {
-  roc_obj <- pROC::roc(y_true, probs, quiet = TRUE)
-  auc_val <- as.numeric(pROC::auc(roc_obj))
-  ci_val <- tryCatch(as.numeric(pROC::ci.auc(roc_obj, quiet = TRUE)), error = function(e) c(NA, auc_val, NA))
-
-  pred_cls <- ifelse(probs >= threshold, 1, 0)
-  tp <- sum(pred_cls == 1 & y_true == 1)
-  tn <- sum(pred_cls == 0 & y_true == 0)
-  fp <- sum(pred_cls == 1 & y_true == 0)
-  fn <- sum(pred_cls == 0 & y_true == 1)
-
-  acc <- (tp + tn) / length(y_true)
-  sens <- if ((tp + fn) > 0) tp / (tp + fn) else NA
-  spec <- if ((tn + fp) > 0) tn / (tn + fp) else NA
-  prec <- if ((tp + fp) > 0) tp / (tp + fp) else NA
-  f1 <- if (!is.na(prec) && !is.na(sens) && (prec + sens) > 0) 2 * prec * sens / (prec + sens) else 0
-  brier <- mean((probs - y_true)^2)
-
-  list(
-    roc_obj = roc_obj,
-    metrics = data.frame(
-      AUC = round(auc_val, 4), AUC_CI_Low = round(ci_val[1], 4), AUC_CI_High = round(ci_val[3], 4),
-      Accuracy = round(acc, 4), Sensitivity = round(sens, 4), Specificity = round(spec, 4),
-      Precision = round(prec, 4), F1_Score = round(f1, 4), Brier_Score = round(brier, 4),
-      stringsAsFactors = FALSE
-    )
-  )
+  .ml_require("pROC")
+  if (!is.numeric(y_true) || !setequal(unique(y_true), c(0, 1)) ||
+      length(y_true) != length(probs) || any(!is.finite(probs)) || any(probs < 0 | probs > 1))
+    stop("Metrics require both binary classes and finite probabilities in [0, 1].")
+  .ml_scalar(threshold, "threshold", 0, 1)
+  r <- pROC::roc(y_true, probs, levels = c(0, 1), direction = "<", quiet = TRUE)
+  auc <- as.numeric(pROC::auc(r))
+  pred <- probs >= threshold
+  tp <- sum(pred & y_true == 1); tn <- sum(!pred & y_true == 0)
+  fp <- sum(pred & y_true == 0); fn <- sum(!pred & y_true == 1)
+  precision <- if (tp + fp > 0) tp / (tp + fp) else NA_real_
+  list(roc_obj = r, metrics = data.frame(AUC = auc,
+    Accuracy = (tp + tn) / length(y_true), Sensitivity = tp / (tp + fn),
+    Specificity = tn / (tn + fp), Precision = precision,
+    F1_Score = if (2 * tp + fp + fn > 0) 2 * tp / (2 * tp + fp + fn) else 0,
+    Brier_Score = mean((probs - y_true)^2)))
 }
 
-run_diagnostic_modeling <- function(
-    X_all, Y_bin, out_dir = "results_ml",
-    diagnostic_models = c("logistic", "ridge", "elastic_net", "random_forest",
-                          "svm_rbf", "lda", "naive_bayes", "knn", "mlp", "xgboost"),
-    train_ratio = 0.7, cv_folds = 5,
-    plot_individual_roc = TRUE, plot_calibration = TRUE, plot_dca = TRUE, plot_shap = TRUE
+#' Unified binary classification with a genuinely held-out test set.
+#' model_type chooses a framework; models chooses algorithms.
+#' feature_selector(expr_data, sample_info) receives training samples ONLY.
+#' candidate_genes is for an independently fixed list, never full-cohort DEGs.
+#' CV scores are development/tuning scores, not nested-CV generalization estimates.
+run_machine_learning <- function(
+    expr_data, sample_info = NULL, candidate_genes = NULL,
+    deg_res = NULL, wgcna_res = NULL,
+    sample_col = "Sample_ID", group_col = "Groups",
+    case_group = "sepsis", control_group = "healthy",
+    out_dir = "results_ml", train_ratio = 0.7, cv_folds = 5,
+    model_type = c("tidymodels", "mlr3"),
+    models = c("elastic_net", "random_forest", "svm_rbf"),
+    feature_selector = NULL, max_features = 100L, tuning_grid = NULL,
+    seed = 42L, threshold = 0.5, plots = TRUE,
+    plot_individual_roc = FALSE, plot_calibration = TRUE, plot_dca = TRUE,
+    plot_shap = FALSE, shap_nsim = 50L, diagnostic_models = NULL, cfg = NULL
 ) {
-  message(">>> Running Multi-Model Diagnostic Benchmark & Evaluation...")
-  dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
-
-  split_idx <- create_stratified_split(Y_bin, train_ratio = train_ratio)
-  X_train <- X_all[split_idx$train, , drop = FALSE]; y_train <- Y_bin[split_idx$train]
-  X_test <- X_all[split_idx$test, , drop = FALSE];   y_test <- Y_bin[split_idx$test]
-
-  message(sprintf("Stratified split: Train = %d (Case=%d, Ctrl=%d) | Test = %d (Case=%d, Ctrl=%d)",
-                  length(y_train), sum(y_train == 1), sum(y_train == 0),
-                  length(y_test), sum(y_test == 1), sum(y_test == 0)))
-
-  folds <- create_stratified_folds(Y_bin, k = cv_folds)
-  metrics_list <- list()
-  cv_probs_map <- list()
-
-  for (m in diagnostic_models) {
-    oof_probs <- rep(NA_real_, length(Y_bin))
-    ok_cv <- TRUE
-    for (f in sort(unique(folds))) {
-      val_mask <- (folds == f)
-      p_val <- train_predict_diagnostic_model(m, X_all[!val_mask, , drop = FALSE], Y_bin[!val_mask], X_all[val_mask, , drop = FALSE])
-      if (is.null(p_val)) { ok_cv <- FALSE; break }
-      oof_probs[val_mask] <- p_val
+  if (!is.null(cfg)) {
+    stop("cfg is no longer accepted; pass named arguments directly. See README_ml.md.")
+  }
+  model_type <- match.arg(model_type)
+  if (!is.null(diagnostic_models)) {
+    if (!missing(models)) stop("Supply models OR diagnostic_models, not both.")
+    models <- diagnostic_models
+  }
+  if (!is.null(deg_res) || !is.null(wgcna_res))
+    stop("Precomputed deg_res/wgcna_res may leak assessment data. Use feature_selector for fold-local selection; see README_ml.md.")
+  supported <- c("logistic", "lasso", "ridge", "elastic_net", "random_forest", "svm_rbf", "xgboost", "lda", "naive_bayes", "knn", "mlp")
+  if (!is.character(models) || !length(models) || anyNA(models) || anyDuplicated(models) || any(!models %in% supported))
+    stop("models must contain unique supported names: ", paste(supported, collapse = ", "))
+  if (!is.null(feature_selector) && !is.function(feature_selector)) stop("feature_selector must be a function.")
+  .ml_scalar(train_ratio, "train_ratio", .Machine$double.eps, 1 - .Machine$double.eps)
+  .ml_scalar(cv_folds, "cv_folds", 2, integer = TRUE)
+  .ml_scalar(seed, "seed", 0, .Machine$integer.max - 100000, integer = TRUE)
+  .ml_scalar(threshold, "threshold", 0, 1)
+  .ml_scalar(shap_nsim, "shap_nsim", 2, integer = TRUE)
+  if (!is.null(max_features)) .ml_scalar(max_features, "max_features", 1, integer = TRUE)
+  for (flag in list(plots, plot_individual_roc, plot_calibration, plot_dca, plot_shap))
+    if (!is.logical(flag) || length(flag) != 1L || is.na(flag)) stop("Plot flags must be TRUE or FALSE.")
+  if (plot_shap && (!plots || is.null(out_dir))) stop("plot_shap requires plots = TRUE and out_dir.")
+  if (!is.null(out_dir) && (!is.character(out_dir) || length(out_dir) != 1L || is.na(out_dir) || !nzchar(out_dir)))
+    stop("out_dir must be a path or NULL.")
+  if (!is.null(tuning_grid) && (!is.list(tuning_grid) || is.null(names(tuning_grid)) ||
+      anyDuplicated(names(tuning_grid)) || any(!names(tuning_grid) %in% models)))
+    stop("tuning_grid must be a named list for the requested models.")
+  grids <- setNames(lapply(models, function(m) .ml_grid(m, tuning_grid[[m]])), models)
+  .ml_dependencies(model_type, models, plot_shap)
+  if (plots && !is.null(out_dir)) .ml_require(c("ggplot2", "dplyr"))
+  if (is.list(expr_data) && !is.data.frame(expr_data) && !is.null(expr_data$norm_expr)) {
+    if (is.null(sample_info)) sample_info <- expr_data$meta
+    expr_data <- expr_data$norm_expr
+  }
+  x <- .ml_matrix(expr_data)
+  if (!is.data.frame(sample_info) || !all(c(sample_col, group_col) %in% names(sample_info)))
+    stop("sample_info must contain ", sample_col, " and ", group_col, ".")
+  ids <- as.character(sample_info[[sample_col]])
+  if (anyNA(ids) || any(!nzchar(ids)) || anyDuplicated(ids)) stop("Metadata sample IDs must be nonempty and unique.")
+  if (any(!colnames(x) %in% ids)) stop("Every expression sample must have metadata.")
+  labels <- c(case_group, control_group)
+  if (!is.character(case_group) || length(case_group) != 1L ||
+      !is.character(control_group) || length(control_group) != 1L ||
+      anyNA(labels) || any(!nzchar(labels)) || anyDuplicated(labels))
+    stop("case_group and control_group must be distinct names.")
+  meta <- as.data.frame(sample_info[match(colnames(x), ids), , drop = FALSE])
+  raw <- as.character(meta[[group_col]])
+  if (anyNA(raw) || any(!raw %in% labels)) stop("Subset the data to case_group/control_group before modeling.")
+  y <- factor(ifelse(raw == case_group, "Case", "Control"), levels = c("Control", "Case"))
+  if (any(table(y) < 4L)) stop("At least four samples per class are required; more may be needed for cv_folds.")
+  if (!is.null(candidate_genes)) {
+    if (!is.character(candidate_genes) || !length(candidate_genes) || anyNA(candidate_genes) ||
+        anyDuplicated(candidate_genes) || any(!candidate_genes %in% rownames(x)))
+      stop("candidate_genes must be a nonempty unique subset of expression gene names.")
+    x <- x[candidate_genes, , drop = FALSE]
+  }
+  rng <- .ml_rng(); on.exit(.ml_restore_rng(rng), add = TRUE)
+  set.seed(seed)
+  index <- data.frame(row = seq_len(ncol(x)), outcome = y)
+  split <- rsample::initial_split(index, prop = train_ratio, strata = outcome, pool = 0)
+  train_index <- rsample::training(split)
+  test_index <- rsample::testing(split)
+  if (any(table(train_index$outcome) < cv_folds) || any(table(test_index$outcome) < 1L))
+    stop("Too few samples per class for train_ratio/cv_folds; reduce cv_folds or adjust the split.")
+  cv <- rsample::vfold_cv(train_index, v = cv_folds, strata = outcome, pool = 0)
+  folds <- vector("list", cv_folds)
+  feature_log <- vector("list", cv_folds + 1L)
+  fold_membership <- vector("list", cv_folds)
+  for (f in seq_len(cv_folds)) {
+    tr <- rsample::analysis(cv$splits[[f]])$row
+    va <- rsample::assessment(cv$splits[[f]])$row
+    genes <- .ml_features(x[, tr, drop = FALSE], meta[tr, , drop = FALSE], feature_selector, max_features)
+    folds[[f]] <- list(train = tr, validation = va, genes = genes)
+    feature_log[[f]] <- data.frame(Fold = as.character(f), gene_symbol = genes)
+    fold_membership[[f]] <- data.frame(sample_id = colnames(x)[va], fold = f)
+  }
+  config_metrics <- list(); cv_predictions <- list(); winners <- list()
+  for (m in models) {
+    grid <- grids[[m]]; scores <- numeric(nrow(grid)); model_predictions <- vector("list", nrow(grid))
+    message("[", model_type, "] ", m, ": ", nrow(grid), " configurations x ", cv_folds, " folds")
+    for (g in seq_len(nrow(grid))) {
+      p <- rep(NA_real_, ncol(x))
+      for (f in seq_len(cv_folds)) {
+        fold <- folds[[f]]
+        fit <- tryCatch(.ml_fit(x[, fold$train, drop = FALSE], y[fold$train], fold$genes,
+          model_type, m, as.list(grid[g, , drop = FALSE]), seed + f),
+          error = function(e) stop(m, " configuration ", g, " fold ", f, ": ", conditionMessage(e), call. = FALSE))
+        p[fold$validation] <- .ml_predict(fit, x[, fold$validation, drop = FALSE])
+      }
+      tr <- train_index$row
+      metric <- compute_diagnostic_metrics(as.numeric(y[tr] == "Case"), p[tr], threshold)$metrics
+      scores[g] <- metric$AUC
+      config_metrics[[length(config_metrics) + 1L]] <- cbind(Model = m, Configuration = g,
+        Parameters = paste(names(grid), unlist(grid[g, ]), sep = "=", collapse = ";"), metric)
+      model_predictions[[g]] <- data.frame(Model = m, sample_id = colnames(x)[tr],
+        true_label = as.numeric(y[tr] == "Case"), pred_prob = p[tr], pred_class = as.integer(p[tr] >= threshold))
     }
-    if (ok_cv && !any(is.na(oof_probs))) {
-      cv_eval <- compute_diagnostic_metrics(Y_bin, oof_probs)
-      metrics_list[[paste0(m, "_cv")]] <- cbind(Model = m, Split = sprintf("%dFold_CV", length(unique(folds))), cv_eval$metrics)
-      cv_probs_map[[m]] <- oof_probs
+    chosen <- which.max(scores)
+    winners[[m]] <- list(configuration = chosen, parameters = as.list(grid[chosen, , drop = FALSE]), auc = scores[chosen])
+    cv_predictions[[m]] <- model_predictions[[chosen]]
+  }
+  tuning_results <- do.call(rbind, config_metrics)
+  cv_metrics <- do.call(rbind, lapply(models, function(m) {
+    row <- tuning_results[tuning_results$Model == m & tuning_results$Configuration == winners[[m]]$configuration, ]
+    cbind(Split = "Train_CV", row)
+  }))
+  best <- models[which.max(vapply(winners, function(w) w$auc, numeric(1)))]
+  tr <- train_index$row; te <- test_index$row
+  genes <- .ml_features(x[, tr, drop = FALSE], meta[tr, , drop = FALSE], feature_selector, max_features)
+  feature_log[[cv_folds + 1L]] <- data.frame(Fold = "Final_train", gene_symbol = genes)
+  fitted <- .ml_fit(x[, tr, drop = FALSE], y[tr], genes, model_type, best, winners[[best]]$parameters, seed)
+  fitted$case_group <- case_group; fitted$control_group <- control_group; fitted$threshold <- threshold
+  p_test <- .ml_predict(fitted, x[, te, drop = FALSE])
+  test_predictions <- data.frame(Model = best, sample_id = colnames(x)[te],
+    true_label = as.numeric(y[te] == "Case"), pred_prob = p_test, pred_class = as.integer(p_test >= threshold))
+  test_eval <- compute_diagnostic_metrics(test_predictions$true_label, p_test, threshold)
+  test_metrics <- cbind(Split = "Test", Model = best, Configuration = winners[[best]]$configuration,
+    Parameters = cv_metrics$Parameters[cv_metrics$Model == best], test_eval$metrics)
+  membership <- data.frame(sample_id = colnames(x), partition = ifelse(seq_len(ncol(x)) %in% tr, "Train", "Test"))
+  result <- structure(list(model_type = model_type, best_model = best, fitted_model = fitted,
+    best_parameters = winners[[best]]$parameters, features = genes, biomarkers = genes,
+    candidate_genes = rownames(x), auc = winners[[best]]$auc, best_cv_auc = winners[[best]]$auc,
+    test_auc = test_eval$metrics$AUC, diagnostic_metrics = rbind(cv_metrics, test_metrics),
+    tuning_results = tuning_results, cv_predictions = do.call(rbind, cv_predictions),
+    test_predictions = test_predictions, split = membership, folds = do.call(rbind, fold_membership),
+    feature_selection = do.call(rbind, feature_log), seed = seed,
+    evaluation_note = "Train_CV is used for tuning/model selection; Test is evaluated only for the selected model. This is not nested CV.",
+    session_info = utils::sessionInfo()), class = "rebuild_ml_result")
+  if (!is.null(out_dir)) {
+    dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
+    if (!dir.exists(out_dir)) stop("Cannot create output directory: ", out_dir)
+    # Keep each run separate so old model plots cannot masquerade as new output.
+    run_dir <- tempfile(paste0(model_type, "_"), tmpdir = out_dir)
+    if (!dir.create(run_dir)) stop("Cannot create run directory: ", run_dir)
+    result$output_dir <- normalizePath(run_dir)
+    tables <- list(diagnostic_model_metrics = result$diagnostic_metrics,
+      tuning_results = result$tuning_results, train_cv_predictions = result$cv_predictions,
+      diagnostic_best_model_predictions = test_predictions, sample_split = membership,
+      cv_folds = result$folds, feature_selection = result$feature_selection,
+      final_model_features = data.frame(gene_symbol = genes))
+    for (nm in names(tables)) utils::write.csv(tables[[nm]], file.path(run_dir, paste0(nm, ".csv")), row.names = FALSE)
+    saveRDS(fitted, file.path(run_dir, "fitted_model.rds"))
+    saveRDS(result, file.path(run_dir, "ml_result.rds"))
+    writeLines(c(result$evaluation_note, capture.output(result$session_info)), file.path(run_dir, "session_info.txt"))
+    if (plots) .ml_plots(result, x, y, tr, te, run_dir, plot_individual_roc, plot_calibration, plot_dca, plot_shap, shap_nsim)
+    message("Results: ", result$output_dir)
+  }
+  result
+}
+
+#' Compatibility entry point for independently specified feature matrices.
+run_diagnostic_modeling <- function(X_all, Y_bin, out_dir = "results_ml",
+    diagnostic_models = c("elastic_net", "random_forest", "svm_rbf"),
+    train_ratio = 0.7, cv_folds = 5, plot_individual_roc = FALSE,
+    plot_calibration = TRUE, plot_dca = TRUE, plot_shap = FALSE,
+    model_type = c("tidymodels", "mlr3"), ...) {
+  if (!setequal(unique(Y_bin), c(0, 1)) || length(Y_bin) != nrow(X_all)) stop("Y_bin must contain both binary classes and match X_all.")
+  if (is.null(rownames(X_all))) rownames(X_all) <- paste0("sample_", seq_len(nrow(X_all)))
+  meta <- data.frame(Sample_ID = rownames(X_all), Groups = ifelse(Y_bin == 1, "Case", "Control"))
+  result <- run_machine_learning(t(X_all), meta, case_group = "Case", control_group = "Control",
+    out_dir = out_dir, models = diagnostic_models, train_ratio = train_ratio, cv_folds = cv_folds,
+    plot_individual_roc = plot_individual_roc, plot_calibration = plot_calibration,
+    plot_dca = plot_dca, plot_shap = plot_shap, model_type = match.arg(model_type), ...)
+  result$metrics <- result$diagnostic_metrics
+  result
+}
+
+.ml_plots <- function(result, x, y, tr, te, out_dir, individual, calibration, dca, shap, nsim) {
+  train_probs <- split(result$cv_predictions$pred_prob, result$cv_predictions$Model)
+  # split() preserves each model's prediction order (the common training order).
+  plot_multi_roc(train_probs, as.numeric(y[tr] == "Case"), file.path(out_dir, "train_cv_roc.pdf"), "Training CV (model selection)")
+  test_probs <- setNames(list(result$test_predictions$pred_prob), result$best_model)
+  truth <- as.numeric(y[te] == "Case")
+  plot_multi_roc(test_probs, truth, file.path(out_dir, "test_roc.pdf"), "Held-out test: selected model")
+  plot_model_comparison_bar(result$diagnostic_metrics[result$diagnostic_metrics$Split == "Train_CV", ], file.path(out_dir, "train_cv_comparison.pdf"))
+  if (calibration) plot_calibration_curve(test_probs, truth, file.path(out_dir, "test_calibration.pdf"))
+  if (dca) plot_dca_curve(test_probs, truth, file.path(out_dir, "test_dca.pdf"))
+  if (individual) plot_individual_biomarker_roc(t(x[result$features, tr, drop = FALSE]),
+    as.numeric(y[tr] == "Case"), file.path(out_dir, "exploratory_train_gene_roc.pdf"))
+  if (shap) {
+    model <- result$fitted_model
+    background <- .ml_frame(x[, tr, drop = FALSE], model$genes)
+    assessment <- .ml_frame(x[, te, drop = FALSE], model$genes)
+    wrapper <- function(object, newdata) {
+      input <- t(as.matrix(newdata)); rownames(input) <- object$genes
+      .ml_predict(object, input)
     }
-    p_test <- train_predict_diagnostic_model(m, X_train, y_train, X_test)
-    if (!is.null(p_test)) {
-      test_eval <- compute_diagnostic_metrics(y_test, p_test)
-      metrics_list[[paste0(m, "_test")]] <- cbind(Model = m, Split = "Test", test_eval$metrics)
-    }
+    set.seed(result$seed)
+    values <- fastshap::explain(model, X = background, newdata = assessment,
+      pred_wrapper = wrapper, nsim = nsim, adjust = TRUE, shap_only = TRUE)
+    colnames(values) <- model$genes
+    utils::write.csv(data.frame(sample_id = colnames(x)[te], values, check.names = FALSE),
+                     file.path(out_dir, "best_model_test_shap.csv"), row.names = FALSE)
+    importance <- data.frame(Gene = model$genes, MeanAbsoluteSHAP = colMeans(abs(values)))
+    p <- ggplot2::ggplot(importance, ggplot2::aes(x = reorder(Gene, MeanAbsoluteSHAP), y = MeanAbsoluteSHAP)) +
+      ggplot2::geom_col(fill = "#00468B") + ggplot2::coord_flip() + ggplot2::theme_bw() +
+      ggplot2::labs(title = paste("Held-out SHAP:", result$best_model), x = NULL, y = "Mean absolute contribution to P(Case)")
+    ggplot2::ggsave(file.path(out_dir, "best_model_test_shap.pdf"), p, width = 7, height = 5)
   }
-
-  if (length(metrics_list) == 0) return(NULL)
-  metrics_df <- dplyr::bind_rows(metrics_list) %>% dplyr::arrange(Split, dplyr::desc(AUC))
-  write.csv(metrics_df, file.path(out_dir, "diagnostic_model_metrics.csv"), row.names = FALSE, quote = FALSE)
-
-  cv_only <- metrics_df %>% dplyr::filter(Split != "Test") %>% dplyr::arrange(dplyr::desc(AUC))
-  best_model <- cv_only$Model[1]
-  best_cv_auc <- cv_only$AUC[1]
-  message(sprintf(">>> Best Diagnostic Model (CV): %s (AUC = %.4f)", best_model, best_cv_auc))
-
-  if (!is.null(cv_probs_map[[best_model]])) {
-    pred_df <- data.frame(sample_id = rownames(X_all), true_label = Y_bin,
-                          pred_prob = round(cv_probs_map[[best_model]], 5),
-                          pred_class = ifelse(cv_probs_map[[best_model]] >= 0.5, 1, 0))
-    write.csv(pred_df, file.path(out_dir, "diagnostic_best_model_predictions.csv"), row.names = FALSE, quote = FALSE)
-  }
-
-  if (length(cv_probs_map) >= 1) {
-    plot_multi_roc(cv_probs_map, Y_bin, file.path(out_dir, "diagnostic_roc_comparison.pdf"),
-                   title = sprintf("Diagnostic Models ROC Comparison (%d-Fold CV)", length(unique(folds))))
-  }
-  plot_model_comparison_bar(cv_only, file.path(out_dir, "diagnostic_model_comparison.pdf"))
-  if (isTRUE(plot_calibration) && length(cv_probs_map) >= 1) {
-    plot_calibration_curve(cv_probs_map[head(cv_only$Model, 4)], Y_bin, file.path(out_dir, "diagnostic_calibration_curve.pdf"))
-  }
-  if (isTRUE(plot_dca) && length(cv_probs_map) >= 1) {
-    plot_dca_curve(cv_probs_map[head(cv_only$Model, 4)], Y_bin, file.path(out_dir, "diagnostic_dca_curve.pdf"))
-  }
-  if (isTRUE(plot_individual_roc) && ncol(X_all) >= 1) {
-    plot_individual_biomarker_roc(X_all, Y_bin, file.path(out_dir, "biomarker_individual_roc.pdf"))
-  }
-  if (isTRUE(plot_shap) && requireNamespace("xgboost", quietly = TRUE) && ncol(X_all) >= 1) {
-    plot_xgboost_shap(X_all, Y_bin, out_dir)
-  }
-
-  list(metrics = metrics_df, best_model = best_model, best_cv_auc = best_cv_auc)
 }
 
 plot_multi_roc <- function(probs_map, y_true, out_pdf, title = "ROC Comparison") {
   roc_df <- dplyr::bind_rows(lapply(names(probs_map), function(m) {
-    r <- pROC::roc(y_true, probs_map[[m]], quiet = TRUE)
+    r <- pROC::roc(y_true, probs_map[[m]], levels = c(0, 1), direction = "<", quiet = TRUE)
     data.frame(FPR = 1 - r$specificities, TPR = r$sensitivities,
-               Model = sprintf("%s (AUC = %.3f)", m, as.numeric(pROC::auc(r))), stringsAsFactors = FALSE) %>%
+               Model = sprintf("%s (AUC = %.3f)", m, as.numeric(pROC::auc(r))), stringsAsFactors = FALSE) |>
       dplyr::arrange(FPR, TPR)
   }))
-  p <- ggplot(roc_df, aes(x = FPR, y = TPR, color = Model)) +
-    geom_line(linewidth = 1.0) +
-    geom_abline(intercept = 0, slope = 1, linetype = "dashed", color = "gray50") +
-    labs(title = title, x = "1 - Specificity (False Positive Rate)", y = "Sensitivity (True Positive Rate)") +
-    theme_bw(base_size = 11) + theme(plot.title = element_text(hjust = 0.5, face = "bold"))
-  ggsave(out_pdf, plot = p, width = 8, height = 5.5)
+  p <- ggplot2::ggplot(roc_df, ggplot2::aes(x = FPR, y = TPR, color = Model)) +
+    ggplot2::geom_line(linewidth = 1.0) +
+    ggplot2::geom_abline(intercept = 0, slope = 1, linetype = "dashed", color = "gray50") +
+    ggplot2::labs(title = title, x = "1 - Specificity (False Positive Rate)", y = "Sensitivity (True Positive Rate)") +
+    ggplot2::theme_bw(base_size = 11) + ggplot2::theme(plot.title = ggplot2::element_text(hjust = 0.5, face = "bold"))
+  ggplot2::ggsave(out_pdf, plot = p, width = 8, height = 5.5)
 }
 
 plot_model_comparison_bar <- function(cv_df, out_pdf) {
@@ -521,12 +456,12 @@ plot_model_comparison_bar <- function(cv_df, out_pdf) {
   plot_df <- dplyr::bind_rows(lapply(metric_cols, function(col_name) {
     data.frame(Model = cv_df$Model, Metric = col_name, Value = cv_df[[col_name]], stringsAsFactors = FALSE)
   }))
-  p <- ggplot(plot_df, aes(x = reorder(Model, Value), y = Value, fill = Metric)) +
-    geom_col(position = position_dodge(width = 0.8), width = 0.7) +
-    coord_flip() + ylim(0, 1.05) +
-    labs(title = "Diagnostic Model Performance Comparison (CV)", x = "Model", y = "Score") +
-    theme_bw(base_size = 11) + theme(plot.title = element_text(hjust = 0.5, face = "bold"))
-  ggsave(out_pdf, plot = p, width = 8.5, height = 5.5)
+  p <- ggplot2::ggplot(plot_df, ggplot2::aes(x = reorder(Model, Value), y = Value, fill = Metric)) +
+    ggplot2::geom_col(position = ggplot2::position_dodge(width = 0.8), width = 0.7) +
+    ggplot2::coord_flip() + ggplot2::ylim(0, 1.05) +
+    ggplot2::labs(title = "Diagnostic Model Performance Comparison (CV)", x = "Model", y = "Score") +
+    ggplot2::theme_bw(base_size = 11) + ggplot2::theme(plot.title = ggplot2::element_text(hjust = 0.5, face = "bold"))
+  ggplot2::ggsave(out_pdf, plot = p, width = 8.5, height = 5.5)
 }
 
 plot_calibration_curve <- function(probs_map, y_true, out_pdf, n_bins = 5) {
@@ -535,18 +470,18 @@ plot_calibration_curve <- function(probs_map, y_true, out_pdf, n_bins = 5) {
     breaks <- unique(quantile(p, probs = seq(0, 1, length.out = n_bins + 1)))
     if (length(breaks) < 3) breaks <- seq(0, 1, length.out = min(n_bins + 1, 4))
     bins <- cut(p, breaks = breaks, include.lowest = TRUE)
-    data.frame(prob = p, y = y_true, bin = bins) %>%
-      dplyr::group_by(bin) %>%
-      dplyr::summarise(mean_pred = mean(prob), obs_frac = mean(y), .groups = "drop") %>%
+    data.frame(prob = p, y = y_true, bin = bins) |>
+      dplyr::group_by(bin) |>
+      dplyr::summarise(mean_pred = mean(prob), obs_frac = mean(y), .groups = "drop") |>
       dplyr::mutate(Model = sprintf("%s (Brier = %.3f)", m, brier))
   }))
-  p <- ggplot(cal_df, aes(x = mean_pred, y = obs_frac, color = Model)) +
-    geom_line(linewidth = 1.0) + geom_point(size = 2.5) +
-    geom_abline(intercept = 0, slope = 1, linetype = "dashed", color = "gray40") +
-    xlim(0, 1) + ylim(0, 1) +
-    labs(title = "Diagnostic Calibration Curve", x = "Mean Predicted Probability", y = "Observed Fraction of Positives") +
-    theme_bw(base_size = 11) + theme(plot.title = element_text(hjust = 0.5, face = "bold"))
-  ggsave(out_pdf, plot = p, width = 7.5, height = 5.5)
+  p <- ggplot2::ggplot(cal_df, ggplot2::aes(x = mean_pred, y = obs_frac, color = Model)) +
+    ggplot2::geom_line(linewidth = 1.0) + ggplot2::geom_point(size = 2.5) +
+    ggplot2::geom_abline(intercept = 0, slope = 1, linetype = "dashed", color = "gray40") +
+    ggplot2::xlim(0, 1) + ggplot2::ylim(0, 1) +
+    ggplot2::labs(title = "Diagnostic Calibration Curve", x = "Mean Predicted Probability", y = "Observed Fraction of Positives") +
+    ggplot2::theme_bw(base_size = 11) + ggplot2::theme(plot.title = ggplot2::element_text(hjust = 0.5, face = "bold"))
+  ggplot2::ggsave(out_pdf, plot = p, width = 7.5, height = 5.5)
 }
 
 plot_dca_curve <- function(probs_map, y_true, out_pdf) {
@@ -559,57 +494,25 @@ plot_dca_curve <- function(probs_map, y_true, out_pdf) {
   })
   dca_list[["Treat_All"]] <- data.frame(Threshold = thresholds, NetBenefit = sapply(thresholds, function(pt) prevalence - (1 - prevalence) * (pt / (1 - pt))), Strategy = "Treat All", stringsAsFactors = FALSE)
   dca_list[["Treat_None"]] <- data.frame(Threshold = thresholds, NetBenefit = 0, Strategy = "Treat None", stringsAsFactors = FALSE)
-  p <- ggplot(dplyr::bind_rows(dca_list), aes(x = Threshold, y = NetBenefit, color = Strategy)) +
-    geom_line(linewidth = 0.95) +
-    coord_cartesian(ylim = c(-0.05, max(prevalence + 0.05, 0.5))) +
-    labs(title = "Decision Curve Analysis (DCA)", x = "High Risk Threshold Probability", y = "Net Benefit") +
-    theme_bw(base_size = 11) + theme(plot.title = element_text(hjust = 0.5, face = "bold"))
-  ggsave(out_pdf, plot = p, width = 7.5, height = 5.5)
+  p <- ggplot2::ggplot(dplyr::bind_rows(dca_list), ggplot2::aes(x = Threshold, y = NetBenefit, color = Strategy)) +
+    ggplot2::geom_line(linewidth = 0.95) +
+    ggplot2::coord_cartesian(ylim = c(-0.05, max(prevalence + 0.05, 0.5))) +
+    ggplot2::labs(title = "Decision Curve Analysis (DCA)", x = "High Risk Threshold Probability", y = "Net Benefit") +
+    ggplot2::theme_bw(base_size = 11) + ggplot2::theme(plot.title = ggplot2::element_text(hjust = 0.5, face = "bold"))
+  ggplot2::ggsave(out_pdf, plot = p, width = 7.5, height = 5.5)
 }
 
 plot_individual_biomarker_roc <- function(X_all, y_true, out_pdf) {
   roc_df <- dplyr::bind_rows(lapply(colnames(X_all), function(g) {
     r <- pROC::roc(y_true, as.numeric(X_all[, g]), quiet = TRUE)
     data.frame(FPR = 1 - r$specificities, TPR = r$sensitivities,
-               Biomarker = sprintf("%s (AUC = %.3f)", g, as.numeric(pROC::auc(r))), stringsAsFactors = FALSE) %>%
+               Biomarker = sprintf("%s (AUC = %.3f)", g, as.numeric(pROC::auc(r))), stringsAsFactors = FALSE) |>
       dplyr::arrange(FPR, TPR)
   }))
-  p <- ggplot(roc_df, aes(x = FPR, y = TPR, color = Biomarker)) +
-    geom_line(linewidth = 1.0) +
-    geom_abline(intercept = 0, slope = 1, linetype = "dashed", color = "gray50") +
-    labs(title = "Individual Biomarker Diagnostic ROC", x = "1 - Specificity", y = "Sensitivity") +
-    theme_bw(base_size = 11) + theme(plot.title = element_text(hjust = 0.5, face = "bold"))
-  ggsave(out_pdf, plot = p, width = 7.5, height = 5.5)
-}
-
-plot_xgboost_shap <- function(X_all, y_true, out_dir) {
-  tryCatch({
-    dmat <- xgboost::xgb.DMatrix(data = as.matrix(X_all), label = y_true)
-    xgb_fit <- xgboost::xgb.train(params = list(objective = "binary:logistic", max_depth = 3, eta = 0.1),
-                                  data = dmat, nrounds = 50, verbose = 0)
-    shap_mat <- predict(xgb_fit, newdata = dmat, predcontrib = TRUE)
-    gene_cols <- colnames(X_all)
-    shap_genes <- shap_mat[, gene_cols, drop = FALSE]
-
-    shap_df_out <- as.data.frame(shap_genes)
-    shap_df_out$sample_id <- rownames(X_all); shap_df_out$true_label <- y_true
-    write.csv(shap_df_out, file.path(out_dir, "xgboost_shap_values.csv"), row.names = FALSE, quote = FALSE)
-
-    ordered_genes <- names(sort(colMeans(abs(shap_genes)), decreasing = FALSE))
-    plot_df <- dplyr::bind_rows(lapply(gene_cols, function(g) {
-      vals <- as.numeric(X_all[, g]); rng <- range(vals, na.rm = TRUE)
-      scaled_val <- if (rng[2] > rng[1]) (vals - rng[1]) / (rng[2] - rng[1]) else rep(0.5, length(vals))
-      data.frame(Gene = factor(g, levels = ordered_genes), SHAP = as.numeric(shap_genes[, g]),
-                 FeatureValue = scaled_val, stringsAsFactors = FALSE)
-    }))
-    p <- ggplot(plot_df, aes(x = SHAP, y = Gene, color = FeatureValue)) +
-      geom_vline(xintercept = 0, linetype = "dashed", color = "gray50") +
-      geom_jitter(height = 0.18, width = 0, size = 2.4, alpha = 0.85) +
-      scale_color_gradient(low = "#3B4992", high = "#EE0000", name = "Normalized\nExpression") +
-      labs(title = "XGBoost TreeSHAP Summary (Diagnostic Biomarkers)",
-           x = "SHAP Value (Impact on Case Log-Odds)", y = "Biomarker") +
-      theme_bw(base_size = 11) + theme(plot.title = element_text(hjust = 0.5, face = "bold"))
-    ggsave(file.path(out_dir, "xgboost_shap_summary.pdf"), plot = p,
-           width = 7.5, height = max(4, 1.2 + 0.6 * length(gene_cols)))
-  }, error = function(e) warning("XGBoost SHAP computation failed: ", e$message))
+  p <- ggplot2::ggplot(roc_df, ggplot2::aes(x = FPR, y = TPR, color = Biomarker)) +
+    ggplot2::geom_line(linewidth = 1.0) +
+    ggplot2::geom_abline(intercept = 0, slope = 1, linetype = "dashed", color = "gray50") +
+    ggplot2::labs(title = "Exploratory training gene ROC", x = "1 - Specificity", y = "Sensitivity") +
+    ggplot2::theme_bw(base_size = 11) + ggplot2::theme(plot.title = ggplot2::element_text(hjust = 0.5, face = "bold"))
+  ggplot2::ggsave(out_pdf, plot = p, width = 7.5, height = 5.5)
 }
